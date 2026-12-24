@@ -10,6 +10,19 @@ const LocationHistory = require('../models/LocationHistory');
 const auth   = require('../middleware/auth');
 const upload = require('../middleware/upload');
 const { tryLinkByToken, tryLinkByPhone, tryLinkByWeakSignals } = require('../helpers/ipLink');
+const { istDayStart, escapeRegex } = require('../helpers/usageInsights');
+
+// Filters shared by the admin device list and the usage dashboard.
+// app=native (new Expo app) | webview (old app); push=on|off; version=exact app version.
+function androidBaseFilter(q) {
+  const f = {};
+  if (q.app === 'native') f.userAgent = /^hadlay-native/;
+  else if (q.app === 'webview') f.userAgent = { $not: /^hadlay-native/ };
+  if (q.version) f.appVersion = String(q.version).slice(0, 20);
+  if (q.push === 'on') { f.fcmToken = { $ne: null }; f.notificationsEnabled = { $ne: false }; }
+  else if (q.push === 'off') f.$and = [{ $or: [{ fcmToken: null }, { notificationsEnabled: false }] }];
+  return f;
+}
 
 async function recordLocationVisit(entityType, entityId, snapshot) {
   await LocationHistory.create({ entityType, entityId, ...snapshot });
@@ -594,14 +607,19 @@ router.get('/devices', auth, async (req, res) => {
     const limit = Math.min(100, parseInt(req.query.limit) || 50);
     const skip  = (page - 1) * limit;
 
-    const filter = {};
+    const filter = androidBaseFilter(req.query);
     if (req.query.search) {
-      const q = new RegExp(req.query.search, 'i');
+      const q = new RegExp(escapeRegex(req.query.search), 'i');
       filter.$or = [
         { brand: q }, { model: q }, { country: q },
         { city: q },  { isp: q },   { appVersion: q },
+        { registeredName: q }, { registeredPhone: q }, { adminLabel: q },
       ];
     }
+    const activeWin = { today: 1, '7': 7, '30': 30 }[req.query.active];
+    if (activeWin) filter.lastSeen = { $gte: istDayStart(activeWin - 1) };
+    else if (req.query.active === 'inactive') filter.lastSeen = { $lt: istDayStart(29) };
+    const sorts = { recent: { lastSeen: -1 }, new: { firstSeen: -1 }, visits: { visitCount: -1 } };
 
     const listSelect = req.query.compact === '1'
       ? '-sessions -contacts -fcmToken'
@@ -609,7 +627,7 @@ router.get('/devices', auth, async (req, res) => {
 
     const [devicesRaw, total] = await Promise.all([
       AndroidDevice.find(filter)
-        .sort({ lastSeen: -1 })
+        .sort(sorts[req.query.sort] || sorts.recent)
         .skip(skip)
         .limit(limit)
         .select(listSelect)
@@ -873,6 +891,65 @@ router.delete('/sms-research/:id', auth, async (req, res) => {
   }
 });
 
+// ── ADMIN: Usage dashboard ───────────────────────────────────
+// GET /api/android/insights?days=7&app=native|webview&version=1.1.0&push=on|off
+router.get('/insights', auth, async (req, res) => {
+  try {
+    const U = require('../helpers/usageInsights');
+    const days = U.parseDays(req.query.days);
+    const since = U.istDayStart(days - 1);
+    const keys = U.dayKeys(days);
+    const base = androidBaseFilter(req.query);
+    const active = { ...base, lastSeen: { $gte: since } };
+    const appType = { $cond: [{ $regexMatch: { input: { $ifNull: ['$userAgent', ''] }, regex: /^hadlay-native/ } }, 'New app', 'Old app (WebView)'] };
+    const pushState = { $cond: [{ $and: [{ $ne: [{ $ifNull: ['$fcmToken', null] }, null] }, { $ne: ['$notificationsEnabled', false] }] }, 'Push on', 'Push off'] };
+
+    const [total, activeCount, newCount, todayCount, inactiveCount, pushOn, avgs,
+      sessionDays, lastDays, newDays, appVersions, androidVersions, brands, cities, appTypes, pushStates, hours, versionOptions] = await Promise.all([
+      AndroidDevice.countDocuments(base),
+      AndroidDevice.countDocuments(active),
+      AndroidDevice.countDocuments({ ...base, firstSeen: { $gte: since } }),
+      AndroidDevice.countDocuments({ ...base, lastSeen: { $gte: U.istDayStart(0) } }),
+      AndroidDevice.countDocuments({ ...base, lastSeen: { $lt: U.istDayStart(29) } }),
+      AndroidDevice.countDocuments({ ...base, fcmToken: { $ne: null }, notificationsEnabled: { $ne: false } }),
+      AndroidDevice.aggregate([{ $match: active }, { $group: { _id: null, visits: { $avg: '$visitCount' } } }]),
+      AndroidDevice.aggregate([
+        { $match: active }, { $unwind: '$sessions' }, { $match: { 'sessions.sessionStart': { $gte: since } } },
+        { $group: { _id: { day: U.dayExpr('$sessions.sessionStart'), id: '$_id' } } },
+      ]),
+      AndroidDevice.aggregate([{ $match: active }, { $group: { _id: { day: U.dayExpr('$lastSeen'), id: '$_id' } } }]),
+      AndroidDevice.aggregate([{ $match: { ...base, firstSeen: { $gte: since } } }, { $group: { _id: U.dayExpr('$firstSeen'), count: { $sum: 1 } } }]),
+      AndroidDevice.aggregate([{ $match: active }, { $group: { _id: '$appVersion', count: { $sum: 1 } } }]),
+      AndroidDevice.aggregate([{ $match: active }, { $group: { _id: '$androidVersion', count: { $sum: 1 } } }]),
+      AndroidDevice.aggregate([{ $match: active }, { $group: { _id: '$brand', count: { $sum: 1 } } }]),
+      AndroidDevice.aggregate([{ $match: active }, { $group: { _id: '$city', count: { $sum: 1 } } }]),
+      AndroidDevice.aggregate([{ $match: active }, { $group: { _id: appType, count: { $sum: 1 } } }]),
+      AndroidDevice.aggregate([{ $match: active }, { $group: { _id: pushState, count: { $sum: 1 } } }]),
+      AndroidDevice.aggregate([
+        { $match: active }, { $unwind: '$sessions' }, { $match: { 'sessions.sessionStart': { $gte: since } } },
+        { $group: { _id: U.hourExpr('$sessions.sessionStart'), count: { $sum: 1 } } },
+      ]),
+      AndroidDevice.distinct('appVersion'),
+    ]);
+
+    res.json({
+      days,
+      kpis: {
+        total, active: activeCount, new: newCount, today: todayCount, inactive30: inactiveCount,
+        pushOn, avgVisits: Math.round((avgs[0]?.visits || 0) * 10) / 10,
+      },
+      daily: { labels: keys, active: U.uniquePerDay(keys, sessionDays, lastDays), new: U.countPerDay(keys, newDays) },
+      appVersions: U.toBreakdown(appVersions), androidVersions: U.toBreakdown(androidVersions),
+      brands: U.toBreakdown(brands), cities: U.toBreakdown(cities, 10),
+      appTypes: U.toBreakdown(appTypes), push: U.toBreakdown(pushStates), hours: U.hourHistogram(hours),
+      versionOptions: versionOptions.filter(Boolean).sort().reverse(),
+    });
+  } catch (err) {
+    console.error('android insights error:', err);
+    res.status(500).json({ message: 'Server error' });
+  }
+});
+
 // ── ADMIN: Stats summary ─────────────────────────────────────
 // GET /api/android/stats
 router.get('/stats', auth, async (req, res) => {
@@ -931,9 +1008,18 @@ router.post('/app-register', async (req, res) => {
       const visitor = await Visitor.findOne({ visitorToken }, '_id').lean().catch(() => null);
       if (visitor) update.linkedVisitorId = visitor._id;
     }
+    // The app registers on every launch (and again when settings change), so count it
+    // as a new session for the usage dashboard only after 30 minutes of quiet.
+    const hashedId = hashDeviceId(String(deviceId));
+    const prev = await AndroidDevice.findOne({ deviceId: hashedId }, 'lastSeen').lean();
+    const isNewSession = !prev || !prev.lastSeen || Date.now() - new Date(prev.lastSeen).getTime() > 30 * 60 * 1000;
+    const sessionPush = isNewSession ? {
+      $push: { sessions: { $each: [{ sessionStart: new Date(), appVersion: update.appVersion }], $slice: -50 } },
+      ...(prev ? { $inc: { visitCount: 1 } } : {}),
+    } : {};
     await AndroidDevice.findOneAndUpdate(
-      { deviceId: hashDeviceId(String(deviceId)) },
-      { $set: update, $setOnInsert: { firstSeen: new Date() } },
+      { deviceId: hashedId },
+      { $set: update, $setOnInsert: { firstSeen: new Date() }, ...sessionPush },
       { upsert: true }
     );
     res.json({ success: true });
