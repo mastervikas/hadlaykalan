@@ -7,6 +7,10 @@ const mandiRateSchema = new mongoose.Schema({
   market: { type: String, default: 'Local Mandi' },
   trend: { type: String, enum: ['up', 'down', 'stable'], default: 'stable' },
   date: { type: Date, default: Date.now },
+  minPrice: { type: Number },
+  maxPrice: { type: Number },
+  // 'agmarknet' = saved by services/mandiAgmarknetCron.js; blank = typed by a person.
+  source: { type: String, default: '' },
   // Set when an app editor added the rate (blank = admin panel).
   addedByName: { type: String },
   addedByVisitorId: { type: mongoose.Schema.Types.ObjectId, ref: 'Visitor' },
