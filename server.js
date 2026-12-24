@@ -109,6 +109,9 @@ mongoose.connect(process.env.MONGODB_URI)
     // Start 24h status/story expiry cleanup cron
     const { startStoryExpiryCron } = require('./services/storyExpiryCron');
     startStoryExpiryCron();
+    // Daily Agmarknet mandi rates (needs DATA_GOV_IN_KEY)
+    const { startMandiCron } = require('./services/mandiAgmarknetCron');
+    startMandiCron();
     // Seed admin user
     const Admin = require('./models/Admin');
     const existing = await Admin.findOne({ email: process.env.ADMIN_EMAIL });
@@ -154,10 +157,10 @@ mongoose.connect(process.env.MONGODB_URI)
     // Seed contest admin user
     const contestAdminEmail = 'contest.admin@hadlaykalan.com';
     const contestAdminExists = await Admin.findOne({ email: contestAdminEmail });
-    if (!contestAdminExists) {
+    if (!contestAdminExists && process.env.CONTEST_ADMIN_PASSWORD) {
       await Admin.create({
         email: contestAdminEmail,
-        password: 'constest@0012',
+        password: process.env.CONTEST_ADMIN_PASSWORD,
         name: 'Contest Admin',
         role: 'contest_admin'
       });
