@@ -538,7 +538,8 @@ function nearbyEntry(v, distanceKm, override = {}) {
   };
 }
 
-// GET /api/visitors/nearby?token=…&radius=50&limit=60
+// GET /api/visitors/nearby?token=…&radius=all|1-500&limit=200
+// Default is everyone who shares, nearest first; the apps filter by distance on the phone.
 router.get('/nearby', async (req, res) => {
   try {
     const visitorToken = req.headers['x-visitor-token'] || req.query.token;
@@ -561,8 +562,9 @@ router.get('/nearby', async (req, res) => {
     if (!profileComplete) return res.status(403).json({ message: 'पहले नाम और मोबाइल नंबर जोड़ें', needsProfile: true, currentVisitor });
     if (!me.nearbySharingEnabled) return res.status(403).json({ message: 'आस-पास के लोग देखने के लिए अपनी लोकेशन साझा करें', needsSharing: true, currentVisitor });
 
-    const radiusKm = Math.min(200, Math.max(1, Number(req.query.radius) || 50));
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 60));
+    const r = Number(req.query.radius);
+    const radiusKm = Number.isFinite(r) && r > 0 ? Math.min(500, r) : null; // null = no distance limit
+    const limit = Math.min(300, Math.max(1, parseInt(req.query.limit, 10) || 200));
     const cutoff = new Date(Date.now() - 60 * 24 * 3600e3); // ignore locations older than 60 days
     const hasCoords = validCoords(me.latitude, me.longitude);
     const baseQuery = { _id: { $ne: me._id }, nearbySharingEnabled: true, locationUpdatedAt: { $gte: cutoff } };
@@ -573,7 +575,8 @@ router.get('/nearby', async (req, res) => {
       const rows = await Visitor.aggregate([
         { $geoNear: {
           near: { type: 'Point', coordinates: [me.longitude, me.latitude] },
-          key: 'geo', distanceField: 'distM', spherical: true, maxDistance: radiusKm * 1000, query: baseQuery,
+          key: 'geo', distanceField: 'distM', spherical: true, query: baseQuery,
+          ...(radiusKm ? { maxDistance: radiusKm * 1000 } : {}),
         } },
         { $limit: limit },
       ]);
@@ -591,15 +594,18 @@ router.get('/nearby', async (req, res) => {
       });
 
       // Old-app-only users (no visitor profile): bounded box first, then exact distance.
-      const dLat = radiusKm / 111, dLng = radiusKm / (111 * Math.max(0.2, Math.cos(me.latitude * Math.PI / 180)));
-      const devices = await AndroidDevice.find({
-        linkedVisitorId: null, nearbySharingEnabled: true, locationUpdatedAt: { $gte: cutoff },
-        latitude: { $gte: me.latitude - dLat, $lte: me.latitude + dLat },
-        longitude: { $gte: me.longitude - dLng, $lte: me.longitude + dLng },
-      }).select('registeredPhone brand model city locationName latitude longitude locationUpdatedAt').limit(50).lean();
+      const devQuery = { linkedVisitorId: null, nearbySharingEnabled: true, locationUpdatedAt: { $gte: cutoff } };
+      if (radiusKm) {
+        const dLat = radiusKm / 111, dLng = radiusKm / (111 * Math.max(0.2, Math.cos(me.latitude * Math.PI / 180)));
+        devQuery.latitude = { $gte: me.latitude - dLat, $lte: me.latitude + dLat };
+        devQuery.longitude = { $gte: me.longitude - dLng, $lte: me.longitude + dLng };
+      }
+      const devices = await AndroidDevice.find(devQuery)
+        .select('registeredPhone brand model city locationName latitude longitude locationUpdatedAt').sort({ locationUpdatedAt: -1 }).limit(100).lean();
       for (const dev of devices) {
+        if (!validCoords(dev.latitude, dev.longitude)) continue;
         const km = haversineDistanceKm(me.latitude, me.longitude, dev.latitude, dev.longitude);
-        if (km > radiusKm) continue;
+        if (radiusKm && km > radiusKm) continue;
         const r = roundKm(km);
         people.push({
           name: dev.registeredPhone ? 'ऐप यूज़र' : (`${dev.brand || ''} ${dev.model || ''}`.trim() || 'ऐप यूज़र'),
@@ -792,6 +798,102 @@ router.post('/track-activity', async (req, res) => {
     await visitor.save();
 
     res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// ── Website usage dashboard ─────────────────────────────────
+// Filters shared by /admin/insights and /admin/list:
+//   source=web (default, browser visits) | app (native app) | all
+//   device=mobile|desktop|tablet, type=registered|guest, days=1|7|30|90
+function visitorBaseFilter(q) {
+  const f = {};
+  const source = q.source || 'web';
+  if (source === 'web') f.platform = { $not: /^app-/ };
+  else if (source === 'app') f.platform = /^app-/;
+  if (['mobile', 'desktop', 'tablet'].includes(q.device)) f.device = q.device;
+  if (q.type === 'registered') f.isRegistered = true;
+  else if (q.type === 'guest') f.isRegistered = { $ne: true };
+  return f;
+}
+
+router.get('/admin/insights', auth, async (req, res) => {
+  try {
+    const U = require('../helpers/usageInsights');
+    const days = U.parseDays(req.query.days);
+    const since = U.istDayStart(days - 1);
+    const keys = U.dayKeys(days);
+    const base = visitorBaseFilter(req.query);
+    const active = { ...base, lastVisit: { $gte: since } };
+
+    const [total, activeCount, newCount, registeredTotal, newRegistered, avgs,
+      logDays, lastDays, newDays, devices, browsers, osStats, cities, pages, hours] = await Promise.all([
+      Visitor.countDocuments(base),
+      Visitor.countDocuments(active),
+      Visitor.countDocuments({ ...base, firstVisit: { $gte: since } }),
+      Visitor.countDocuments({ ...base, isRegistered: true }),
+      Visitor.countDocuments({ ...base, registeredAt: { $gte: since } }),
+      Visitor.aggregate([{ $match: active }, { $group: { _id: null, visits: { $avg: '$visitCount' }, time: { $avg: '$totalTimeOnSite' } } }]),
+      Visitor.aggregate([
+        { $match: active }, { $unwind: '$activityLog' }, { $match: { 'activityLog.ts': { $gte: since } } },
+        { $group: { _id: { day: U.dayExpr('$activityLog.ts'), id: '$_id' } } },
+      ]),
+      Visitor.aggregate([{ $match: active }, { $group: { _id: { day: U.dayExpr('$lastVisit'), id: '$_id' } } }]),
+      Visitor.aggregate([{ $match: { ...base, firstVisit: { $gte: since } } }, { $group: { _id: U.dayExpr('$firstVisit'), count: { $sum: 1 } } }]),
+      Visitor.aggregate([{ $match: active }, { $group: { _id: '$device', count: { $sum: 1 } } }]),
+      Visitor.aggregate([{ $match: active }, { $group: { _id: '$browser', count: { $sum: 1 } } }]),
+      Visitor.aggregate([{ $match: active }, { $group: { _id: '$os', count: { $sum: 1 } } }]),
+      Visitor.aggregate([{ $match: active }, { $group: { _id: '$city', count: { $sum: 1 } } }]),
+      Visitor.aggregate([
+        { $match: active }, { $unwind: '$activityLog' },
+        { $match: { 'activityLog.ts': { $gte: since }, 'activityLog.type': { $in: ['page_view', 'page_switch'] } } },
+        { $group: { _id: '$activityLog.page', count: { $sum: 1 } } }, { $sort: { count: -1 } }, { $limit: 10 },
+      ]),
+      Visitor.aggregate([
+        { $match: active }, { $unwind: '$activityLog' }, { $match: { 'activityLog.ts': { $gte: since } } },
+        { $group: { _id: U.hourExpr('$activityLog.ts'), count: { $sum: 1 } } },
+      ]),
+    ]);
+
+    res.json({
+      days,
+      kpis: {
+        total, active: activeCount, new: newCount, returning: Math.max(0, activeCount - newCount),
+        registered: registeredTotal, newRegistered,
+        avgVisits: Math.round((avgs[0]?.visits || 0) * 10) / 10,
+        avgMinutes: Math.round(((avgs[0]?.time || 0) / 60000) * 10) / 10,
+      },
+      daily: { labels: keys, active: U.uniquePerDay(keys, logDays, lastDays), new: U.countPerDay(keys, newDays) },
+      devices: U.toBreakdown(devices), browsers: U.toBreakdown(browsers), os: U.toBreakdown(osStats),
+      cities: U.toBreakdown(cities, 10), pages: U.toBreakdown(pages, 10), hours: U.hourHistogram(hours),
+    });
+  } catch (err) {
+    console.error('visitor insights error:', err);
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// Light, paged visitor list for the website dashboard (no activity logs).
+router.get('/admin/list', auth, async (req, res) => {
+  try {
+    const U = require('../helpers/usageInsights');
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, parseInt(req.query.limit, 10) || 25);
+    const filter = visitorBaseFilter(req.query);
+    if (req.query.days) filter.lastVisit = { $gte: U.istDayStart(U.parseDays(req.query.days) - 1) };
+    if (req.query.q) {
+      const rx = new RegExp(U.escapeRegex(req.query.q), 'i');
+      filter.$or = [{ visitorName: rx }, { registeredName: rx }, { registeredPhone: rx }, { city: rx }, { ipAddresses: rx }];
+    }
+    const sorts = { recent: { lastVisit: -1 }, new: { firstVisit: -1 }, visits: { visitCount: -1 }, time: { totalTimeOnSite: -1 } };
+    const [rows, total] = await Promise.all([
+      Visitor.find(filter).sort(sorts[req.query.sort] || sorts.recent).skip((page - 1) * limit).limit(limit)
+        .select('visitorName registeredName registeredPhone isRegistered device browser os city platform visitCount totalTimeOnSite firstVisit lastVisit currentStreak')
+        .lean(),
+      Visitor.countDocuments(filter),
+    ]);
+    res.json({ rows, total, page, pages: Math.max(1, Math.ceil(total / limit)) });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
