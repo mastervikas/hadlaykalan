@@ -68,6 +68,19 @@ router.delete('/mandi-rates/:id', auth, async (req, res) => {
   }
 });
 
+// Run the Agmarknet sync now (main admin only). ?dry=1 saves nothing and lists
+// the market names the API returned, to check spellings.
+router.post('/mandi-sync', auth, auth.requireAdmin, async (req, res) => {
+  try {
+    const { syncMandiRates } = require('../services/mandiAgmarknetCron');
+    const dryRun = req.query.dry === '1';
+    const result = await syncMandiRates({ dryRun, notify: !dryRun && req.query.notify !== '0' });
+    res.status(result.ok ? 200 : 400).json(result);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
 // ---- Mandi Crops (dropdown options) ----
 router.get('/mandi-crops', async (req, res) => {
   try {
